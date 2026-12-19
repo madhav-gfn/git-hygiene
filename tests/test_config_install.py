@@ -91,3 +91,59 @@ def test_cli_install_command_reports_result(tmp_path, monkeypatch):
 def test_needs_setup_false_when_env_already_set(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-live")
     assert config.needs_first_run_setup({}) is False
+
+
+def test_prompt_api_key_requires_explicit_skip(monkeypatch):
+    import io
+    from rich.console import Console
+    from rich.prompt import Prompt
+
+    def make_console():
+        buf = io.StringIO()
+        return Console(file=buf, force_terminal=False, color_system=None), buf
+
+    # Bare Enter does NOT skip — re-prompts until 'skip' is typed
+    answers = iter(["", "   ", "skip"])
+    monkeypatch.setattr(Prompt, "ask", lambda *a, **kw: next(answers))
+    c, buf = make_console()
+    assert cli._prompt_api_key(c, "") is None
+    assert "No key entered" in buf.getvalue()
+    assert "Skipped OpenRouter API key" in buf.getvalue()
+
+    # Existing key can be kept with 'keep'
+    answers2 = iter(["", "keep"])
+    monkeypatch.setattr(Prompt, "ask", lambda *a, **kw: next(answers2))
+    c2, buf2 = make_console()
+    assert cli._prompt_api_key(c2, "sk-or-1234567890abcd") == "sk-or-1234567890abcd"
+    assert "sk-or...abcd" in buf2.getvalue()
+
+    # New key echoes masked only
+    answers3 = iter(["sk-or-secretvalue9876"])
+    monkeypatch.setattr(Prompt, "ask", lambda *a, **kw: next(answers3))
+    c3, buf3 = make_console()
+    assert cli._prompt_api_key(c3, "") == "sk-or-secretvalue9876"
+    assert "sk-or...9876" in buf3.getvalue()
+    assert "secretvalue" not in buf3.getvalue()
+
+
+def test_parse_selection_and_list_stageable_files(with_remote):
+    import pytest
+    from conftest import git
+
+    assert cli._parse_selection("1, 3-4, 1", 5) == [0, 2, 3]
+    with pytest.raises(ValueError):
+        cli._parse_selection("0", 3)
+    with pytest.raises(ValueError):
+        cli._parse_selection("2-5", 3)
+
+    # Modify tracked file first (tests leading-space preservation on ' M a.txt')
+    (with_remote / "a.txt").write_text("changed\n", encoding="utf-8")
+    (with_remote / "new.py").write_text("x = 1\n", encoding="utf-8")
+    (with_remote / ".env").write_text("K=V\n", encoding="utf-8")
+
+    rows = cli._list_stageable_files(with_remote)
+    by_path = {p: k for k, p in rows}
+    assert by_path["a.txt"] == "modified"
+    assert by_path["new.py"] == "untracked"
+    assert by_path[".env"] == "secret"
+

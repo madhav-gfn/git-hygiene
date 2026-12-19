@@ -10,7 +10,7 @@
 
 1. **Double-click `dist\hygiene.exe`** (or run `./build.ps1` once to build it from source).
 2. **First-run setup runs automatically** if no LLM environment variables or saved config exist yet:
-   - Paste your free **`OPENROUTER_API_KEY`** (or press Enter to run completely offline).
+   - Paste your free **`OPENROUTER_API_KEY`** (type `skip` or `s` to run completely offline; bare `Enter` will not skip accidentally).
    - Confirm or customize the **local summarizer URL/model** (optional; falls back deterministically if no local server is running).
    - Pick a **default projects folder** so double-clicking `hygiene.exe` scans your repos immediately.
    - Choose **`y`** when asked to **install `hygiene` to your User PATH** (copies to `%LOCALAPPDATA%\git-hygiene\bin\hygiene.exe`, no admin rights needed).
@@ -81,7 +81,7 @@ Never force-pushes. Never auto-stages untracked files. Refuses on secrets, prote
 ### Interactive Cockpit Hotkeys
 Run `hygiene` with no arguments (or double-click `hygiene.exe`):
 - **Main screen:** `[#]` Inspect repo · `[D]` AI scan top repos · `[S]` Setup · `[R]` Rescan · `[Q]` Quit
-- **Repo screen:** `[1]` Commit staged (Nemotron gate + AI message preview with accept/edit/`[R]` regen) · `[2]` Push branch (Nemotron gate + preview) · `[3]` Preview exact redacted diff/README context · `[4]` Re-run Nemotron · `[B]` Back
+- **Repo screen:** `[1]` Stage files (explicit picker, blocks secrets) · `[2]` Commit staged (Nemotron gate + AI message preview) · `[3]` Generate commit message (standalone draft/regen/commit) · `[4]` Push branch (Nemotron gate + new-branch option if protected) · `[5]` Preview exact redacted diff/README context · `[6]` Re-run Nemotron · `[B]` Back
 
 ---
 

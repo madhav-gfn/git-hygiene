@@ -14,7 +14,7 @@ class GitError(RuntimeError):
         self.code = code
 
 
-def run_git(dir: Path | str, *args: str, check: bool = True) -> tuple[int, str]:
+def run_git(dir: Path | str, *args: str, check: bool = True, strip: bool = True) -> tuple[int, str]:
     # GIT_OPTIONAL_LOCKS=0: scanning must never contend with an IDE's index.
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     p = subprocess.run(
@@ -27,7 +27,7 @@ def run_git(dir: Path | str, *args: str, check: bool = True) -> tuple[int, str]:
     )
     if check and p.returncode != 0:
         raise GitError(p.stderr.strip(), p.returncode)
-    return p.returncode, p.stdout.strip()
+    return p.returncode, (p.stdout.strip() if strip else p.stdout)
 
 
 @dataclass

@@ -119,6 +119,83 @@ def _run_batch_decisions(reports, prov, *, threshold: float, max_repos: int, has
     return attempted, ok
 
 
+def _prompt_api_key(console, current_key: str) -> str | None:
+    """Prompt for OpenRouter API key; bare Enter never skips silently."""
+    from rich.prompt import Prompt
+
+    if current_key:
+        label = "OpenRouter API key [dim][input hidden][/] ('keep' to keep, 'skip' to skip)"
+    else:
+        label = "OpenRouter API key [dim][input hidden][/] (type 'skip' for offline)"
+    while True:
+        raw = Prompt.ask(label, password=True, show_default=False).strip()
+        low = raw.lower()
+        if not raw:
+            hint = "type 'keep' to keep current or 'skip' to continue" if current_key else "type 'skip' to continue offline"
+            console.print(f"[yellow]No key entered. Paste your key, or {hint}.[/]")
+            continue
+        if low in ("s", "skip"):
+            console.print("[dim]Skipped OpenRouter API key.[/]")
+            return None
+        if current_key and low in ("k", "keep"):
+            console.print(f"[dim]Keeping key: {config_mod.mask_secret(current_key)}[/]")
+            return current_key
+        console.print(f"[green]Captured key: {config_mod.mask_secret(raw)}[/]")
+        return raw
+
+
+def _parse_selection(spec: str, max_idx: int) -> list[int]:
+    """Parse 1-based selections like '1,3-5' into sorted unique 0-based indices."""
+    picked: set[int] = set()
+    for part in spec.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            pieces = tok.split("-", 1)
+            start, end = int(pieces[0].strip()), int(pieces[1].strip())
+            if start < 1 or end < start or end > max_idx:
+                raise ValueError(f"range out of bounds: {tok}")
+            picked.update(range(start - 1, end))
+        else:
+            idx = int(tok)
+            if idx < 1 or idx > max_idx:
+                raise ValueError(f"number out of bounds: {tok}")
+            picked.add(idx - 1)
+    if not picked:
+        raise ValueError("no files selected")
+    return sorted(picked)
+
+
+def _list_stageable_files(repo: Path) -> list[tuple[str, str]]:
+    """Return (status_label, path) for unstaged/untracked working-tree entries."""
+    from . import gitx, scan as scan_mod
+
+    code, out = gitx.run_git(repo, "status", "--porcelain=v1", "-uall", check=False, strip=False)
+    if code != 0 or not out:
+        return []
+    rows: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        xy, path_part = line[:2], line[3:]
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1]
+        path_part = path_part.strip('"')
+        if xy == "??":
+            status = "untracked"
+        elif xy[1] == "D":
+            status = "deleted"
+        elif xy[1] != " ":
+            status = "modified"
+        else:
+            continue
+        if scan_mod.is_secret(path_part, scan_mod.DEFAULT_SECRET_GLOBS):
+            status = "secret"
+        rows.append((status, path_part))
+    return rows
+
+
 def _run_setup_wizard(console, *, first_run: bool = False) -> dict:
     """Interactive setup wizard for LLM keys, local summarizer, default root, and PATH install."""
     from rich import box
@@ -141,11 +218,11 @@ def _run_setup_wizard(console, *, first_run: bool = False) -> dict:
         f"OpenRouter key: [bold]{config_mod.mask_secret(cur_or)}[/]\n"
         f"Local summarizer: [bold]{cur_model}[/] @ [dim]{cur_url}[/]\n"
         f"CLI on User PATH: [{'bold ' + ui.SAFE_COLOR if installed else 'dim'}]{'installed' if installed else 'not installed'}[/]\n\n"
-        "[dim]Environment variables always override saved config. Leave key blank to run offline.[/]"
+        "[dim]Environment variables always override saved config. Type 'skip' at the key prompt to run offline.[/]"
     )
     console.print(Panel(intro, title=f"[bold {ui.ACCENT}]{title}[/]", box=box.ROUNDED, border_style=ui.ACCENT, padding=(0, 1)))
 
-    new_or = Prompt.ask("OpenRouter API key (Enter to keep/skip)", default="", password=True).strip()
+    new_or = _prompt_api_key(console, cur_or)
     if new_or:
         cfg["OPENROUTER_API_KEY"] = new_or
         os.environ["OPENROUTER_API_KEY"] = new_or
@@ -310,6 +387,85 @@ def _interactive(root: Path | None = None) -> None:
                 cached_ctx = context_mod.build_context(repo, report, mode="scan")
                 assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
 
+        def _interactive_stage() -> bool:
+            from rich import box
+            from rich.table import Table
+
+            entries = _list_stageable_files(repo)
+            if not entries:
+                console.print("[yellow]No unstaged or untracked files to stage.[/]")
+                return False
+            tbl = Table(box=box.SIMPLE_HEAD, header_style="bold")
+            tbl.add_column("#", justify="right", no_wrap=True)
+            tbl.add_column("TYPE", no_wrap=True)
+            tbl.add_column("PATH")
+            for idx, (kind, p) in enumerate(entries, 1):
+                style = "bold red" if kind == "secret" else ("cyan" if kind == "untracked" else "yellow")
+                tbl.add_row(str(idx), f"[{style}]{kind}[/]", p)
+            console.print(tbl)
+            sel = Prompt.ask("Stage file numbers (e.g. 1,3 or 1-2, 'b' to cancel)", default="b").strip()
+            if sel.lower() in ("b", "q", "cancel"):
+                return False
+            indices = _parse_selection(sel, len(entries))
+            chosen = [entries[i][1] for i in indices]
+            guards.check_stage_paths(chosen)
+            gitx.run_git(repo, "add", "--", *chosen)
+            console.print(f"[green]Staged {len(chosen)} file(s):[/] {', '.join(chosen)}")
+            return True
+
+        def _draft_message(c_ctx):
+            ai_prov = resolve_ai_provider(None, None)
+            with console.status("[bold #22c55e]Drafting commit message...[/]"):
+                suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
+            while True:
+                ui.render_commit_preview(c_ctx.files, c_ctx.diff_stat, suggested, src, console)
+                msg_choice = Prompt.ask(
+                    "Message ([Enter]=use, [R]=regen, [B]=cancel, or type custom)", default=""
+                ).strip()
+                if msg_choice.lower() == "r":
+                    with console.status("[bold #22c55e]Regenerating commit message...[/]"):
+                        suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
+                    continue
+                if msg_choice.lower() == "b":
+                    return None
+                return msg_choice or suggested
+
+        def _do_commit(pre_msg: str | None = None) -> bool:
+            nonlocal report, cached_ctx
+            if not guards.staged_files(repo):
+                if Prompt.ask("Nothing is staged yet. Stage files now?", choices=["y", "n"], default="y") == "y":
+                    if not _interactive_stage():
+                        return False
+                    report = scan_mod.scan_one(repo)
+                else:
+                    return False
+            mc.validate_commit_preconditions(repo, include=None, staged_only=True)
+            with console.status("[bold #38bdf8]Preparing staged context...[/]"):
+                c_ctx = context_mod.build_context(repo, report, mode="commit")
+                cached_ctx = c_ctx
+            if dec_prov is not None:
+                with console.status("[bold #a855f7]Running Nemotron commit gate...[/]"):
+                    assess(report, dec_prov, mode="commit", context=c_ctx, threshold=threshold, cache=cache)
+                ui.render_verdict_panel(report, c_ctx, console, threshold=threshold)
+            if is_blocked(report.commit_decision, threshold):
+                reason = Prompt.ask("Nemotron BLOCKED commit. Override reason (type 'abort' to cancel)", default="abort").strip()
+                if not reason or reason.lower() == "abort":
+                    console.print("[yellow]Commit aborted.[/]")
+                    return False
+                mp.log_override(repo, reason, action="commit")
+            elif report.commit_decision and report.commit_decision.choice == "caution":
+                console.print("[yellow]Warning: Nemotron flagged this commit as caution.[/]")
+            final_msg = pre_msg if pre_msg else _draft_message(c_ctx)
+            if not final_msg:
+                console.print("[dim]Commit cancelled.[/]")
+                return False
+            if Prompt.ask(f"Commit staged files with message:\n  {final_msg}\nProceed?", choices=["y", "n"], default="n") == "y":
+                cmds = mc.plan_commit(repo, include=None, staged_only=True, message=final_msg)
+                sha = mc.execute(repo, cmds)
+                console.print(f"[green]Committed {sha}[/]")
+                return True
+            return False
+
         mutated = False
         while True:
             console.clear()
@@ -317,55 +473,66 @@ def _interactive(root: Path | None = None) -> None:
             if dec_prov is not None or report.commit_decision or report.push_decision:
                 ui.render_verdict_panel(report, cached_ctx, console, threshold=threshold)
             console.print(
-                "\n[bold][1][/] Commit staged  ·  [bold][2][/] Push branch  ·  "
-                "[bold][3][/] Preview context  ·  [bold][4][/] Re-run AI  ·  [bold][B][/] Back"
+                "\n[bold][1][/] Stage files  ·  [bold][2][/] Commit staged  ·  "
+                "[bold][3][/] Generate message  ·  [bold][4][/] Push branch  ·  "
+                "[bold][5][/] Preview context  ·  [bold][6][/] Re-run AI  ·  [bold][B][/] Back"
             )
             action = Prompt.ask("Action", default="b").strip().lower()
             if action in ("b", "q"):
                 break
             try:
                 if action == "1":
-                    mc.validate_commit_preconditions(repo, include=None, staged_only=True)
+                    if _interactive_stage():
+                        report = scan_mod.scan_one(repo)
+                        mutated = True
+                        if dec_prov is not None:
+                            with console.status("[bold #a855f7]Refreshing Nemotron verdict...[/]"):
+                                cached_ctx = context_mod.build_context(repo, report, mode="scan")
+                                assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
+                elif action == "2":
+                    if _do_commit():
+                        report = scan_mod.scan_one(repo)
+                        mutated = True
+                        cached_ctx = None
+                elif action == "3":
+                    if not guards.staged_files(repo):
+                        if Prompt.ask("Nothing is staged yet. Stage files first?", choices=["y", "n"], default="y") == "y":
+                            if not _interactive_stage():
+                                Prompt.ask("Press Enter to continue")
+                                continue
+                            report = scan_mod.scan_one(repo)
+                            mutated = True
+                        else:
+                            Prompt.ask("Press Enter to continue")
+                            continue
                     with console.status("[bold #38bdf8]Preparing staged context...[/]"):
                         c_ctx = context_mod.build_context(repo, report, mode="commit")
-                    if dec_prov is not None:
-                        with console.status("[bold #a855f7]Running Nemotron commit gate...[/]"):
-                            assess(report, dec_prov, mode="commit", context=c_ctx, threshold=threshold, cache=cache)
-                        ui.render_verdict_panel(report, c_ctx, console, threshold=threshold)
-                    if is_blocked(report.commit_decision, threshold):
-                        reason = Prompt.ask("Nemotron BLOCKED commit. Override reason (blank to abort)", default="").strip()
-                        if not reason:
-                            console.print("[yellow]Commit aborted.[/]")
-                            Prompt.ask("Press Enter")
-                            continue
-                        mp.log_override(repo, reason, action="commit")
-                    elif report.commit_decision and report.commit_decision.choice == "caution":
-                        console.print("[yellow]Warning: Nemotron flagged this commit as caution.[/]")
-
-                    ai_prov = resolve_ai_provider(None, None)
-                    with console.status("[bold #22c55e]Drafting commit message...[/]"):
-                        suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
-                    while True:
-                        ui.render_commit_preview(c_ctx.files, c_ctx.diff_stat, suggested, src, console)
-                        msg_choice = Prompt.ask("Message ([Enter]=use, [R]=regen, or type custom)", default="").strip()
-                        if msg_choice.lower() == "r":
-                            with console.status("[bold #22c55e]Regenerating commit message...[/]"):
-                                suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
-                            continue
-                        final_msg = msg_choice or suggested
-                        break
-                    if Prompt.ask("Commit these staged files?", choices=["y", "n"], default="n") == "y":
-                        cmds = mc.plan_commit(repo, include=None, staged_only=True, message=final_msg)
-                        sha = mc.execute(repo, cmds)
-                        console.print(f"[green]Committed {sha}[/]")
-                        mutated = True
-                        Prompt.ask("Press Enter")
-                        break
-                elif action == "2":
+                    drafted = _draft_message(c_ctx)
+                    if drafted and Prompt.ask("Commit now using this message?", choices=["y", "n"], default="n") == "y":
+                        if _do_commit(pre_msg=drafted):
+                            report = scan_mod.scan_one(repo)
+                            mutated = True
+                            cached_ctx = None
+                elif action == "4":
                     if not report.branch or report.branch == "(detached)":
                         console.print("[red]Cannot push without a current branch.[/]")
                     else:
-                        cmd, warnings = mp.plan_push(repo, report, report.branch)
+                        new_branch: str | None = None
+                        try:
+                            cmd, warnings = mp.plan_push(repo, report, report.branch)
+                        except guards.GuardError as exc:
+                            if "protected" in str(exc).lower() and (
+                                Prompt.ask(f"{exc}\nPush to a new branch instead?", choices=["y", "n"], default="y") == "y"
+                            ):
+                                cand = Prompt.ask("New branch name").strip()
+                                if not cand:
+                                    console.print("[yellow]Push cancelled.[/]")
+                                    Prompt.ask("Press Enter to continue")
+                                    continue
+                                new_branch = cand
+                                cmd, warnings = mp.plan_push(repo, report, report.branch, new_branch=new_branch)
+                            else:
+                                raise
                         remote = mp.remote_for(repo, report.branch)
                         p_ctx = None
                         if dec_prov is not None:
@@ -374,25 +541,27 @@ def _interactive(root: Path | None = None) -> None:
                                 assess(report, dec_prov, mode="push", context=p_ctx, threshold=threshold, cache=cache)
                             ui.render_verdict_panel(report, p_ctx, console, threshold=threshold)
                         if is_blocked(report.push_decision, threshold):
-                            reason = Prompt.ask("Nemotron BLOCKED push. Override reason (blank to abort)", default="").strip()
-                            if not reason:
+                            reason = Prompt.ask(
+                                "Nemotron BLOCKED push. Override reason (type 'abort' to cancel)", default="abort"
+                            ).strip()
+                            if not reason or reason.lower() == "abort":
                                 console.print("[yellow]Push aborted.[/]")
-                                Prompt.ask("Press Enter")
+                                Prompt.ask("Press Enter to continue")
                                 continue
                             mp.log_override(repo, reason, action="push")
                         elif report.push_decision and report.push_decision.choice == "caution":
                             warnings = [*warnings, "Nemotron flagged this push as caution."]
-                        ui.render_push_preview(report.branch, report.branch, remote, cmd, warnings, console)
+                        ui.render_push_preview(report.branch, new_branch or report.branch, remote, cmd, warnings, console)
                         if Prompt.ask("Push this branch?", choices=["y", "n"], default="n") == "y":
                             console.print(mp.execute(repo, cmd))
+                            report = scan_mod.scan_one(repo)
                             mutated = True
-                            Prompt.ask("Press Enter")
-                            break
-                elif action == "3":
+                            cached_ctx = None
+                elif action == "5":
                     with console.status("[bold #38bdf8]Building redacted context preview...[/]"):
                         cached_ctx = context_mod.build_context(repo, report, mode="scan")
                     ui.render_context_preview(cached_ctx, console)
-                elif action == "4":
+                elif action == "6":
                     _, dec_prov, note = _resolve_decision(True, "openrouter", None, 15.0)
                     if dec_prov is None:
                         console.print(f"[dim]{note or UNAVAILABLE_DECISION}[/]")
@@ -401,7 +570,7 @@ def _interactive(root: Path | None = None) -> None:
                             cached_ctx = context_mod.build_context(repo, report, mode="scan")
                             assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
                         continue
-            except (guards.GuardError, gitx.GitError) as exc:
+            except (guards.GuardError, gitx.GitError, ValueError) as exc:
                 console.print(f"[red]Action refused: {exc}[/]")
             Prompt.ask("Press Enter to continue")
         if mutated:
