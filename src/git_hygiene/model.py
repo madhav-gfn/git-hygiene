@@ -94,6 +94,7 @@ class RepoReport(BaseModel):
     decision: DecisionResult | None = None
     commit_decision: DecisionResult | None = None
     push_decision: DecisionResult | None = None
+    decision_error: str | None = None
     final_severity: Severity = Severity.CLEAN
     error: str | None = None
 

@@ -14,7 +14,9 @@ def sanitized_input(reports: list[RepoReport], max_repos: int = 25, hash_paths: 
     clean = [redact_path(r.path, hash_paths) for r in ranked if r.final_severity == Severity.CLEAN]
     repos = []
     for r in shown:
-        d = r.model_dump(mode="json", exclude={"decision", "commit_decision", "push_decision", "error"})
+        d = r.model_dump(
+            mode="json", exclude={"decision", "commit_decision", "push_decision", "decision_error", "error"}
+        )
         d["path"] = redact_path(r.path, hash_paths)
         repos.append(d)
     out = {"version": 1, "repos": repos, "clean_repos": clean[:50]}

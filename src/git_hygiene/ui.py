@@ -239,6 +239,8 @@ def render_verdict_panel(
             padding=(0, 1),
         )
     )
+    if report.decision_error and report.commit_decision is None and report.push_decision is None:
+        console.print(f"[{WARN_COLOR}]Decision unavailable:[/] {report.decision_error}")
 
 
 def render_commit_preview(

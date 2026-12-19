@@ -62,11 +62,13 @@ def test_critical_floor_not_suppressed(with_remote):
 
 def test_fallback_on_error_and_low_confidence(with_remote):
     r = dirty_report(with_remote)
-    assess(r, FakeProvider(raises=TimeoutError()))
+    assess(r, FakeProvider(raises=TimeoutError("timed out")))
     assert r.decision is None and r.commit_decision is None and r.final_severity == Severity.WARN
+    assert r.decision_error is not None and "TimeoutError" in r.decision_error
     r = dirty_report(with_remote)
     assess(r, FakeProvider(choice="block", confidence=0.4))
     assert r.decision is None and r.commit_decision is None and r.final_severity == Severity.WARN
+    assert r.decision_error is not None and "inconclusive" in r.decision_error
 
 
 def test_cache_hit_and_bust_on_diff_change(with_remote, tmp_path):

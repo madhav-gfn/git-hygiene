@@ -187,6 +187,23 @@ def _call_provider(
     return out
 
 
+def _format_decision_error(exc: Exception) -> str:
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", "?")
+        try:
+            body = resp.json()
+            msg = (body.get("error") or {}).get("message") if isinstance(body, dict) else None
+            if msg:
+                compact = " ".join(str(msg).split())
+                return f"HTTP {code}: {compact[:220]}"
+        except Exception:
+            pass
+        return f"HTTP {code}"
+    msg = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {msg[:180]}" if msg else type(exc).__name__
+
+
 def assess(
     report: RepoReport,
     provider: Any,
@@ -228,7 +245,8 @@ def assess(
     else:
         try:
             answers = _call_provider(provider, state_str, questions)
-        except Exception:
+        except Exception as exc:
+            report.decision_error = _format_decision_error(exc)
             return report  # fallback: deterministic stands
 
         commit_dec = (
@@ -242,6 +260,7 @@ def assess(
             else None
         )
         if commit_dec is not None or push_dec is not None:
+            report.decision_error = None
             cache.put(
                 k,
                 {
@@ -249,6 +268,8 @@ def assess(
                     "push_decision": push_dec.model_dump(mode="json", by_alias=True) if push_dec else None,
                 },
             )
+        else:
+            report.decision_error = "inconclusive (confidence below minimum threshold)"
 
     if commit_dec is not None:
         report.commit_decision = commit_dec

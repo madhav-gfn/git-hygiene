@@ -638,7 +638,8 @@ def scan(
             console=None if json_out else console,
         )
         if attempted > 0 and ok == 0:
-            notes.append(UNAVAILABLE_DECISION)
+            first_err = next((r.decision_error for r in reports if r.decision_error), None)
+            notes.append(f"{UNAVAILABLE_DECISION}: {first_err}" if first_err else UNAVAILABLE_DECISION)
 
     narrative = None
     if ai or explain:
@@ -735,7 +736,8 @@ def commit(
         assess(report, dec_prov, mode="commit", context=ctx, threshold=decision_threshold, cache=DiskCache("decision"))
         d = report.commit_decision
         if d is None:
-            typer.echo(UNAVAILABLE_DECISION, err=True)
+            msg = f"{UNAVAILABLE_DECISION}: {report.decision_error}" if report.decision_error else UNAVAILABLE_DECISION
+            typer.echo(msg, err=True)
         else:
             ui.render_verdict_panel(report, ctx, console, threshold=decision_threshold)
             if is_blocked(d, decision_threshold):
@@ -830,7 +832,8 @@ def push(
         assess(report, dec_prov, mode="push", context=ctx, threshold=decision_threshold, cache=DiskCache("decision"))
         d = report.push_decision
         if d is None:
-            typer.echo(UNAVAILABLE_DECISION, err=True)
+            msg = f"{UNAVAILABLE_DECISION}: {report.decision_error}" if report.decision_error else UNAVAILABLE_DECISION
+            typer.echo(msg, err=True)
         else:
             ui.render_verdict_panel(report, ctx, console, threshold=decision_threshold)
             if is_blocked(d, decision_threshold):

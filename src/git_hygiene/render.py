@@ -48,6 +48,8 @@ def to_json(reports: list[RepoReport], root: str, redact_home: bool = True) -> s
             exclude.add("commit_decision")
         if r.push_decision is None:
             exclude.add("push_decision")
+        if not r.decision_error:
+            exclude.add("decision_error")
         d = r.model_dump(mode="json", by_alias=True, exclude=exclude)
         d["path"] = tildify(r.path) if redact_home else r.path
         repos.append(d)
