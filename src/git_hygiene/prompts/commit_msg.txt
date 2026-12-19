@@ -1,0 +1,1 @@
+Write a single conventional-commit message (type(scope): summary, <=72 chars, optional concise body of 1-3 bullets for non-trivial changes) using the intent, README summary, staged files, diff stat, and staged diff (or summary) provided. Output only the commit message, with no markdown fences or preamble.

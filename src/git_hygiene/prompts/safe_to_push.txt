@@ -1,0 +1,1 @@
+Given the sanitized repository state JSON, is it safe to push? Respond true/false with a probability.

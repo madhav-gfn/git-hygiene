@@ -1,0 +1,1 @@
+Given the sanitized impact summary JSON, rate the blast radius from 0 (trivial) to 10 (severe) against the rubric.
