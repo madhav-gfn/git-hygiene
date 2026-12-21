@@ -208,6 +208,36 @@ def test_openrouter_429_and_single_decide_impact(monkeypatch):
     assert res.score == 6.5 and res.confidence == 0.8
 
 
+def test_openrouter_falls_back_on_degraded_or_timeout(monkeypatch):
+    seen_models = []
+
+    class FallbackResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "perplexity/pplx-decider-flash-v1.3",
+                "answers": {
+                    "safe_to_commit": {"type": "noul", "noul": 0.91},
+                },
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        seen_models.append(json["model"])
+        if json["model"] == DEFAULT_MODEL:
+            req = httpx.Request("POST", URL)
+            resp = httpx.Response(400, json={"error": {"message": "DEGRADED function cannot be invoked"}}, request=req)
+            raise httpx.HTTPStatusError("400", request=req, response=resp)
+        return FallbackResp()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    prov = OpenRouterProvider(api_key="or-test")
+    res = prov.decide(Decision(kind="safe-to-commit", state="{}", question="Safe?"))
+    assert seen_models == [DEFAULT_MODEL, "perplexity/pplx-decider-flash-v1.3:free"]
+    assert res.bool_ is True and res.model == "perplexity/pplx-decider-flash-v1.3"
+
+
 def test_legacy_single_question_provider_fallback(with_remote):
     class LegacyOnly:
         name = "legacy"

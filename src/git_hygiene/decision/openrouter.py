@@ -9,6 +9,10 @@ from ..model import Decision, DecisionResult
 from .base import QUESTIONS
 
 DEFAULT_MODEL = "nvidia/nemotron-3.5-decision-8b:free"
+FALLBACK_MODELS = (
+    "perplexity/pplx-decider-flash-v1.3:free",
+    "perplexity/pplx-decider-v1.3:free",
+)
 URL = "https://openrouter.ai/api/v1/decisions"
 
 
@@ -72,16 +76,39 @@ def _single_question(d: Decision) -> tuple[str, dict[str, Any]]:
 class OpenRouterProvider:
     name = "openrouter"
 
-    def __init__(self, model: str | None = None, timeout: float = 15.0, api_key: str | None = None):
-        self.model = model or os.environ.get("HYGIENE_DECISION_MODEL") or DEFAULT_MODEL
+    def __init__(
+        self,
+        model: str | None = None,
+        timeout: float = 15.0,
+        api_key: str | None = None,
+        fallback_models: tuple[str, ...] | None = None,
+    ):
+        explicit = model or os.environ.get("HYGIENE_DECISION_MODEL")
+        self.model = explicit or DEFAULT_MODEL
         self.timeout = timeout
         self.api_key = api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "")
+        if fallback_models is not None:
+            self.fallback_models = fallback_models
+        else:
+            # Automatically fall back only when using the default free slug.
+            self.fallback_models = FALLBACK_MODELS if not explicit else ()
 
-    def decide_many(self, state: str, questions: dict[str, dict[str, Any]]) -> dict[str, DecisionResult]:
+    def _should_fallback(self, exc: Exception) -> bool:
         import httpx
 
-        if not self.api_key:
-            raise RuntimeError("OPENROUTER_API_KEY not set")
+        if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            if code in (429, 500, 502, 503, 504):
+                return True
+            if code == 400 and "DEGRADED" in (exc.response.text or "").upper():
+                return True
+        return False
+
+    def _request_model(self, model: str, state: str, questions: dict[str, dict[str, Any]]) -> dict[str, DecisionResult]:
+        import httpx
+
         t0 = time.monotonic()
         r = httpx.post(
             URL,
@@ -89,13 +116,13 @@ class OpenRouterProvider:
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             },
-            json={"model": self.model, "state": state, "questions": questions},
+            json={"model": model, "state": state, "questions": questions},
             timeout=self.timeout,
         )
         r.raise_for_status()
         latency_ms = int((time.monotonic() - t0) * 1000)
         data = r.json()
-        resp_model = data.get("model") or self.model
+        resp_model = data.get("model") or model
         answers = data.get("answers")
         if not isinstance(answers, dict):
             raise ValueError("missing answers map in decision response")
@@ -106,6 +133,22 @@ class OpenRouterProvider:
         if not out:
             raise ValueError("no matching answers in decision response")
         return out
+
+    def decide_many(self, state: str, questions: dict[str, dict[str, Any]]) -> dict[str, DecisionResult]:
+        if not self.api_key:
+            raise RuntimeError("OPENROUTER_API_KEY not set")
+        candidates = (self.model, *self.fallback_models)
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            try:
+                return self._request_model(candidate, state, questions)
+            except Exception as exc:
+                last_exc = exc
+                has_next = idx + 1 < len(candidates)
+                if not has_next or not self._should_fallback(exc):
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
     def decide(self, d: Decision) -> DecisionResult:
         qkey, qdef = _single_question(d)
