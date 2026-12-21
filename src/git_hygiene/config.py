@@ -90,6 +90,24 @@ def get_default_root(cfg: dict[str, Any] | None = None) -> Path | None:
     return None
 
 
+VALID_DELETE_MODES = ("ask", "recycle", "permanent")
+
+
+def get_delete_mode(cfg: dict[str, Any] | None = None) -> str:
+    data = cfg if cfg is not None else load_config()
+    val = str(data.get("cleanup_delete_mode") or "ask").strip().lower()
+    return val if val in VALID_DELETE_MODES else "ask"
+
+
+def get_page_size(cfg: dict[str, Any] | None = None, default: int = 10) -> int:
+    data = cfg if cfg is not None else load_config()
+    try:
+        n = int(data.get("page_size", default))
+        return max(5, min(50, n))
+    except (TypeError, ValueError):
+        return default
+
+
 def mask_secret(value: str | None) -> str:
     if not value:
         return "(not set)"

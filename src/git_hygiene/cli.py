@@ -21,6 +21,8 @@ commit_app = typer.Typer(add_completion=False, help="Commit with safety guards (
 push_app = typer.Typer(add_completion=False, help="Push with safety guards (dry-run by default; never force).")
 setup_app = typer.Typer(add_completion=False, help="Configure API keys, local summarizer, and default folder.")
 install_app = typer.Typer(add_completion=False, help="Install hygiene command onto your User PATH.")
+remotes_app = typer.Typer(add_completion=False, help="Check upstream & remote default-branch changes.")
+clean_app = typer.Typer(add_completion=False, help="Inspect space taken by temporary, cache, build, and dep files.")
 
 EXIT = {Severity.CLEAN: 0, Severity.INFO: 0, Severity.WARN: 1, Severity.CRITICAL: 2}
 UNAVAILABLE_DECISION = "[decision: unavailable, using deterministic]"
@@ -241,6 +243,21 @@ def _run_setup_wizard(console, *, first_run: bool = False) -> dict:
     if new_root:
         cfg["default_root"] = str(Path(new_root).expanduser().resolve())
 
+    cur_del = config_mod.get_delete_mode(cfg)
+    new_del = Prompt.ask(
+        "Cleanup delete preference (ask / recycle / permanent)",
+        choices=["ask", "recycle", "permanent"],
+        default=cur_del,
+    ).strip().lower()
+    cfg["cleanup_delete_mode"] = new_del
+
+    cur_page = str(config_mod.get_page_size(cfg))
+    raw_page = Prompt.ask("Dashboard rows per page (5-50)", default=cur_page).strip()
+    try:
+        cfg["page_size"] = max(5, min(50, int(raw_page)))
+    except ValueError:
+        cfg["page_size"] = 10
+
     cfg["setup_completed"] = True
     saved_path = config_mod.save_config(cfg)
     console.print(f"[{ui.SAFE_COLOR}]Saved config to {saved_path}[/]")
@@ -281,300 +298,91 @@ def install(
     console.print(res.message)
 
 
-def _interactive(root: Path | None = None) -> None:
-    """Keyboard-driven Rich cockpit; mutations always require confirmation."""
+@remotes_app.command("remotes")
+def remotes(
+    path: Path = typer.Argument(None, help="Scan root (default: cwd)"),
+    depth: int = typer.Option(4, "--depth"),
+    fetch: bool = typer.Option(False, "--fetch", help="Run non-interactive `git fetch --prune` first"),
+) -> None:
+    """Check whether tracking upstream or remote main/master has new commits."""
+    from rich import box
     from rich.console import Console
-    from rich.prompt import Prompt
+    from rich.table import Table
 
-    from . import context as context_mod, gitx, render, scan as scan_mod, ui
-    from .decision import assess, is_blocked
-    from .decision.cache import DiskCache
-    from .llm import commit_msg
-    from .llm.providers import resolve_ai_provider
-    from .mutate import commit as mc, guards, push as mp
+    from . import remote_check, render, scan as scan_mod, ui
 
+    config_mod.load_into_env()
     console = Console()
-    cfg = config_mod.load_into_env()
-    if config_mod.needs_first_run_setup(cfg):
-        cfg = _run_setup_wizard(console, first_run=True)
+    base = (path or Path.cwd()).expanduser().resolve()
+    repos = scan_mod.discover(base, depth=depth)
+    if not repos:
+        console.print(f"[yellow]No Git repositories found in {base}.[/]")
+        return
 
-    base = (root or Path.cwd()).expanduser().resolve()
-    threshold = 0.85
-
-    def _rescan(target: Path):
-        with console.status("[bold #38bdf8]Scanning repositories...[/]"):
-            repos = scan_mod.discover(target)
-            return scan_mod.scan_all(repos)
-
-    reports = _rescan(base)
-    if not reports and root is None:
-        saved_root = config_mod.get_default_root(cfg)
-        if saved_root is not None and saved_root != base:
-            base = saved_root
-            reports = _rescan(base)
-    if not reports and root is None:
-        entered = Prompt.ask(f"No Git repos found in {base}. Folder to scan (Enter to quit)", default="").strip()
-        if not entered:
-            return
-        cand = Path(entered).expanduser().resolve()
-        if cand.exists() and cand.is_dir():
-            base = cand
-            cfg["default_root"] = str(base)
-            config_mod.save_config(cfg)
-            reports = _rescan(base)
-
-    while True:
-        dec_label, sum_label, llm_label = _status_chips()
-        console.clear()
-        ui.render_banner(
-            console,
-            root=str(base),
-            decision_label=dec_label,
-            summarizer_label=sum_label,
-            llm_label=llm_label,
+    table = Table(box=box.ROUNDED, border_style=ui.MUTED, header_style="bold")
+    table.add_column("REPO", no_wrap=True)
+    table.add_column("BRANCH", no_wrap=True)
+    table.add_column("UPSTREAM")
+    table.add_column("REMOTE DEFAULT")
+    for r in repos:
+        rs = remote_check.inspect_remotes(r, fetch=fetch)
+        rel = render._short_repo(str(r), max_len=32, root=str(base))
+        up = rs.upstream.status_label if rs.upstream else "no upstream"
+        df = (
+            f"{rs.default_remote.ref}: {rs.default_remote.status_label}"
+            if rs.default_remote
+            else "—"
         )
-        ui.render_kpis(reports, console)
-        ordered = render.sort_reports(reports)
-        render.render_table(ordered, console=console, selectable=True, threshold=threshold, root=str(base))
-        if not reports:
-            console.print("No Git repositories found.")
-            return
-        console.print(
-            "\n[bold][#][/] Inspect repo  ·  [bold][D][/] AI scan top repos  ·  "
-            "[bold][S][/] Setup  ·  [bold][R][/] Rescan  ·  [bold][Q][/] Quit"
-        )
-        choice = Prompt.ask("Select", default="q").strip().lower()
-        if choice == "q":
-            return
-        if choice == "s":
-            cfg = _run_setup_wizard(console, first_run=False)
-            new_default = config_mod.get_default_root(cfg)
-            if new_default is not None and new_default != base:
-                base = new_default
-                reports = _rescan(base)
-            Prompt.ask("Press Enter")
-            continue
-        if choice == "r":
-            reports = _rescan(base)
-            continue
-        if choice == "d":
-            enabled, prov, note = _resolve_decision(True, "openrouter", None, 15.0)
-            if prov is None:
-                console.print(f"[dim]{note or UNAVAILABLE_DECISION}[/]")
-                Prompt.ask("Press Enter")
-            else:
-                attempted, ok = _run_batch_decisions(
-                    reports, prov, threshold=threshold, max_repos=10,
-                    hash_paths=False, secret_globs=None, console=console,
-                )
-                if attempted > 0 and ok == 0:
-                    console.print(f"[dim]{UNAVAILABLE_DECISION}[/]")
-                    Prompt.ask("Press Enter")
-            continue
-        try:
-            report = ordered[int(choice) - 1]
-        except (ValueError, IndexError):
-            console.print("[red]Choose a listed number.[/]")
-            Prompt.ask("Press Enter")
-            continue
+        if rs.fetch_ok is False:
+            df = f"[red]fetch error: {rs.fetch_error}[/]"
+        table.add_row(rel, rs.branch or "—", up, df)
+    console.print(table)
 
-        repo = Path(report.path)
-        cache = DiskCache("decision")
-        cached_ctx = None
-        _, dec_prov, _ = _resolve_decision(None, "openrouter", None, 15.0)
-        if dec_prov is not None and report.commit_decision is None and report.push_decision is None:
-            with console.status("[bold #a855f7]Analyzing diff & README with Nemotron...[/]"):
-                cached_ctx = context_mod.build_context(repo, report, mode="scan")
-                assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
 
-        def _interactive_stage() -> bool:
-            from rich import box
-            from rich.table import Table
+@clean_app.command("clean")
+def clean(
+    path: Path = typer.Argument(None, help="Scan root (default: cwd)"),
+    depth: int = typer.Option(4, "--depth"),
+) -> None:
+    """Visually report reclaimable cache, build, and dependency space across repos."""
+    from rich import box
+    from rich.console import Console
+    from rich.table import Table
 
-            entries = _list_stageable_files(repo)
-            if not entries:
-                console.print("[yellow]No unstaged or untracked files to stage.[/]")
-                return False
-            tbl = Table(box=box.SIMPLE_HEAD, header_style="bold")
-            tbl.add_column("#", justify="right", no_wrap=True)
-            tbl.add_column("TYPE", no_wrap=True)
-            tbl.add_column("PATH")
-            for idx, (kind, p) in enumerate(entries, 1):
-                style = "bold red" if kind == "secret" else ("cyan" if kind == "untracked" else "yellow")
-                tbl.add_row(str(idx), f"[{style}]{kind}[/]", p)
-            console.print(tbl)
-            sel = Prompt.ask("Stage file numbers (e.g. 1,3 or 1-2, 'b' to cancel)", default="b").strip()
-            if sel.lower() in ("b", "q", "cancel"):
-                return False
-            indices = _parse_selection(sel, len(entries))
-            chosen = [entries[i][1] for i in indices]
-            guards.check_stage_paths(chosen)
-            gitx.run_git(repo, "add", "--", *chosen)
-            console.print(f"[green]Staged {len(chosen)} file(s):[/] {', '.join(chosen)}")
-            return True
+    from . import cleanup, render, scan as scan_mod, ui
 
-        def _draft_message(c_ctx):
-            ai_prov = resolve_ai_provider(None, None)
-            with console.status("[bold #22c55e]Drafting commit message...[/]"):
-                suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
-            while True:
-                ui.render_commit_preview(c_ctx.files, c_ctx.diff_stat, suggested, src, console)
-                msg_choice = Prompt.ask(
-                    "Message ([Enter]=use, [R]=regen, [B]=cancel, or type custom)", default=""
-                ).strip()
-                if msg_choice.lower() == "r":
-                    with console.status("[bold #22c55e]Regenerating commit message...[/]"):
-                        suggested, src = commit_msg.suggest_with_source(repo, ai_prov, context=c_ctx)
-                    continue
-                if msg_choice.lower() == "b":
-                    return None
-                return msg_choice or suggested
+    config_mod.load_into_env()
+    console = Console()
+    base = (path or Path.cwd()).expanduser().resolve()
+    repos = scan_mod.discover(base, depth=depth)
+    if not repos:
+        console.print(f"[yellow]No Git repositories found in {base}.[/]")
+        return
 
-        def _do_commit(pre_msg: str | None = None) -> bool:
-            nonlocal report, cached_ctx
-            if not guards.staged_files(repo):
-                if Prompt.ask("Nothing is staged yet. Stage files now?", choices=["y", "n"], default="y") == "y":
-                    if not _interactive_stage():
-                        return False
-                    report = scan_mod.scan_one(repo)
-                else:
-                    return False
-            mc.validate_commit_preconditions(repo, include=None, staged_only=True)
-            with console.status("[bold #38bdf8]Preparing staged context...[/]"):
-                c_ctx = context_mod.build_context(repo, report, mode="commit")
-                cached_ctx = c_ctx
-            if dec_prov is not None:
-                with console.status("[bold #a855f7]Running Nemotron commit gate...[/]"):
-                    assess(report, dec_prov, mode="commit", context=c_ctx, threshold=threshold, cache=cache)
-                ui.render_verdict_panel(report, c_ctx, console, threshold=threshold)
-            if is_blocked(report.commit_decision, threshold):
-                reason = Prompt.ask("Nemotron BLOCKED commit. Override reason (type 'abort' to cancel)", default="abort").strip()
-                if not reason or reason.lower() == "abort":
-                    console.print("[yellow]Commit aborted.[/]")
-                    return False
-                mp.log_override(repo, reason, action="commit")
-            elif report.commit_decision and report.commit_decision.choice == "caution":
-                console.print("[yellow]Warning: Nemotron flagged this commit as caution.[/]")
-            final_msg = pre_msg if pre_msg else _draft_message(c_ctx)
-            if not final_msg:
-                console.print("[dim]Commit cancelled.[/]")
-                return False
-            if Prompt.ask(f"Commit staged files with message:\n  {final_msg}\nProceed?", choices=["y", "n"], default="n") == "y":
-                cmds = mc.plan_commit(repo, include=None, staged_only=True, message=final_msg)
-                sha = mc.execute(repo, cmds)
-                console.print(f"[green]Committed {sha}[/]")
-                return True
-            return False
+    results = cleanup.scan_workspace_cleanup(repos)
+    max_b = max((rc.total_bytes for rc in results), default=1)
+    table = Table(box=box.ROUNDED, border_style=ui.MUTED, header_style="bold")
+    table.add_column("VISUAL", no_wrap=True)
+    table.add_column("RECLAIMABLE", justify="right", no_wrap=True)
+    table.add_column("SAFE CACHE", justify="right", no_wrap=True)
+    table.add_column("ITEMS", justify="right", no_wrap=True)
+    table.add_column("REPO")
+    for rc in results:
+        bar = cleanup.bar_text(rc.total_bytes, max_b, width=14)
+        rel = render._short_repo(str(rc.repo), max_len=36, root=str(base))
+        table.add_row(bar, cleanup.format_size(rc.total_bytes), cleanup.format_size(rc.safe_bytes), str(len(rc.items)), rel)
+    console.print(table)
+    total_b = sum(rc.total_bytes for rc in results)
+    safe_b = sum(rc.safe_bytes for rc in results)
+    console.print(f"[bold]Total reclaimable:[/] {cleanup.format_size(total_b)}   [dim](safe caches: {cleanup.format_size(safe_b)})[/]")
+    console.print("[dim]Run `hygiene` (interactive TUI) and press [W] to review and remove items visually.[/]")
 
-        mutated = False
-        while True:
-            console.clear()
-            ui.render_repo_card(report, console)
-            if dec_prov is not None or report.commit_decision or report.push_decision:
-                ui.render_verdict_panel(report, cached_ctx, console, threshold=threshold)
-            console.print(
-                "\n[bold][1][/] Stage files  ·  [bold][2][/] Commit staged  ·  "
-                "[bold][3][/] Generate message  ·  [bold][4][/] Push branch  ·  "
-                "[bold][5][/] Preview context  ·  [bold][6][/] Re-run AI  ·  [bold][B][/] Back"
-            )
-            action = Prompt.ask("Action", default="b").strip().lower()
-            if action in ("b", "q"):
-                break
-            try:
-                if action == "1":
-                    if _interactive_stage():
-                        report = scan_mod.scan_one(repo)
-                        mutated = True
-                        if dec_prov is not None:
-                            with console.status("[bold #a855f7]Refreshing Nemotron verdict...[/]"):
-                                cached_ctx = context_mod.build_context(repo, report, mode="scan")
-                                assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
-                elif action == "2":
-                    if _do_commit():
-                        report = scan_mod.scan_one(repo)
-                        mutated = True
-                        cached_ctx = None
-                elif action == "3":
-                    if not guards.staged_files(repo):
-                        if Prompt.ask("Nothing is staged yet. Stage files first?", choices=["y", "n"], default="y") == "y":
-                            if not _interactive_stage():
-                                Prompt.ask("Press Enter to continue")
-                                continue
-                            report = scan_mod.scan_one(repo)
-                            mutated = True
-                        else:
-                            Prompt.ask("Press Enter to continue")
-                            continue
-                    with console.status("[bold #38bdf8]Preparing staged context...[/]"):
-                        c_ctx = context_mod.build_context(repo, report, mode="commit")
-                    drafted = _draft_message(c_ctx)
-                    if drafted and Prompt.ask("Commit now using this message?", choices=["y", "n"], default="n") == "y":
-                        if _do_commit(pre_msg=drafted):
-                            report = scan_mod.scan_one(repo)
-                            mutated = True
-                            cached_ctx = None
-                elif action == "4":
-                    if not report.branch or report.branch == "(detached)":
-                        console.print("[red]Cannot push without a current branch.[/]")
-                    else:
-                        new_branch: str | None = None
-                        try:
-                            cmd, warnings = mp.plan_push(repo, report, report.branch)
-                        except guards.GuardError as exc:
-                            if "protected" in str(exc).lower() and (
-                                Prompt.ask(f"{exc}\nPush to a new branch instead?", choices=["y", "n"], default="y") == "y"
-                            ):
-                                cand = Prompt.ask("New branch name").strip()
-                                if not cand:
-                                    console.print("[yellow]Push cancelled.[/]")
-                                    Prompt.ask("Press Enter to continue")
-                                    continue
-                                new_branch = cand
-                                cmd, warnings = mp.plan_push(repo, report, report.branch, new_branch=new_branch)
-                            else:
-                                raise
-                        remote = mp.remote_for(repo, report.branch)
-                        p_ctx = None
-                        if dec_prov is not None:
-                            with console.status("[bold #a855f7]Running Nemotron push gate...[/]"):
-                                p_ctx = context_mod.build_context(repo, report, mode="push")
-                                assess(report, dec_prov, mode="push", context=p_ctx, threshold=threshold, cache=cache)
-                            ui.render_verdict_panel(report, p_ctx, console, threshold=threshold)
-                        if is_blocked(report.push_decision, threshold):
-                            reason = Prompt.ask(
-                                "Nemotron BLOCKED push. Override reason (type 'abort' to cancel)", default="abort"
-                            ).strip()
-                            if not reason or reason.lower() == "abort":
-                                console.print("[yellow]Push aborted.[/]")
-                                Prompt.ask("Press Enter to continue")
-                                continue
-                            mp.log_override(repo, reason, action="push")
-                        elif report.push_decision and report.push_decision.choice == "caution":
-                            warnings = [*warnings, "Nemotron flagged this push as caution."]
-                        ui.render_push_preview(report.branch, new_branch or report.branch, remote, cmd, warnings, console)
-                        if Prompt.ask("Push this branch?", choices=["y", "n"], default="n") == "y":
-                            console.print(mp.execute(repo, cmd))
-                            report = scan_mod.scan_one(repo)
-                            mutated = True
-                            cached_ctx = None
-                elif action == "5":
-                    with console.status("[bold #38bdf8]Building redacted context preview...[/]"):
-                        cached_ctx = context_mod.build_context(repo, report, mode="scan")
-                    ui.render_context_preview(cached_ctx, console)
-                elif action == "6":
-                    _, dec_prov, note = _resolve_decision(True, "openrouter", None, 15.0)
-                    if dec_prov is None:
-                        console.print(f"[dim]{note or UNAVAILABLE_DECISION}[/]")
-                    else:
-                        with console.status("[bold #a855f7]Re-running Nemotron 3.5 Decision...[/]"):
-                            cached_ctx = context_mod.build_context(repo, report, mode="scan")
-                            assess(report, dec_prov, mode="scan", context=cached_ctx, threshold=threshold, cache=cache)
-                        continue
-            except (guards.GuardError, gitx.GitError, ValueError) as exc:
-                console.print(f"[red]Action refused: {exc}[/]")
-            Prompt.ask("Press Enter to continue")
-        if mutated:
-            reports = _rescan(base)
+
+def _interactive(root: Path | None = None) -> None:
+    """Launch the full Textual TUI (arrows, mouse, Esc-to-back, pagination, tooltips)."""
+    from .tui import run_tui
+
+    run_tui(root=root)
 
 
 @scan_app.command()
@@ -887,6 +695,12 @@ def main() -> None:
     elif argv[0] == "install":
         sys.argv = [sys.argv[0], *argv[1:]]
         install_app(prog_name="hygiene")
+    elif argv[0] == "remotes":
+        sys.argv = [sys.argv[0], *argv[1:]]
+        remotes_app(prog_name="hygiene")
+    elif argv[0] == "clean":
+        sys.argv = [sys.argv[0], *argv[1:]]
+        clean_app(prog_name="hygiene")
     else:
         scan_app(prog_name="hygiene")
 
